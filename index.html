@@ -907,7 +907,7 @@ try{
 
 /* ---------- Constants / seed data ---------- */
 const CONTEXTS = ["Sales","Operations","Admin","Personal","Finance","Marketing"];
-const APP_VERSION = "v1.30.1";
+const APP_VERSION = "v1.31.0";
 /* No real names or emails in this file: the repo is public. The team roster lives in
    Supabase (members table) and on each device, and arrives with the first sync. */
 const ME = { id:"me-denley", name:"Me", role:"", email:"", isMe:true };
@@ -2020,6 +2020,23 @@ async function removePin(){
 }
 function openWhoAmI(){
   const me=myId();
+  if(ui.authUser){
+    // Signed in: who you are comes from your sign-in, so there's no switching people on this device
+    const m=member(me)||{};
+    openSheet(`
+      <div class="sheet-hd"><h2>Your account</h2><button class="sheet-close" onclick="closeSheet()">${X}</button></div>
+      <div class="sheet-body">
+        <div class="who-row on" style="cursor:default">
+          <div class="wa" style="background:var(--green)">${initials(m.name)}</div>
+          <div style="flex:1"><div class="wn">${esc(m.name||"")}</div><div class="wr">${esc(authEmail())}</div></div>
+        </div>
+        <p style="color:var(--text-2);font-size:13.5px;margin:12px 2px 14px;line-height:1.55">You're signed in on this device, and GSD keeps you signed in. Your timesheet and Personal tasks are only visible to you.</p>
+        ${identityOk()?"":`<button class="btn row" style="margin-bottom:8px" onclick="openClaimSheet()">Pick your name</button>`}
+        <button class="btn ghost row" onclick="signOut()">Sign out of this device</button>
+      </div>`);
+    return;
+  }
+  if(state.settings.supabaseUrl){ openSignIn(); return; }
   const rows=state.members.map(m=>`
     <button class="who-row${m.id===me?" on":""}" onclick="setCurrentUser('${m.id}')">
       <div class="wa" style="background:${m.id===me?'var(--green)':colorFor(m.id)}">${initials(m.name)}</div>
@@ -2051,6 +2068,20 @@ function memberStats(id){
 }
 /* Rolling 7-day high-payoff % from the timesheet (HP ÷ HP+LP rated blocks) */
 function hpWindow(id,endOffset){
+  // Signed in: other people's figures come from the server summary (totals only, never
+  // their time blocks). Your own are always worked out here from your own timesheet.
+  const me=myId(), T=ui.teamHP;
+  if(T && id!==me){
+    const pick=r=>endOffset?{hp:r.prev_hp,lp:r.prev_lp}:{hp:r.cur_hp,lp:r.cur_lp};
+    let hp=0,lp=0;
+    if(id){ const r=T[id]; if(r){ const x=pick(r); hp=x.hp*BLOCK_H; lp=x.lp*BLOCK_H; } }
+    else {
+      Object.keys(T).forEach(k=>{ if(k===me) return; const x=pick(T[k]); hp+=x.hp*BLOCK_H; lp+=x.lp*BLOCK_H; });
+      const mine=hpWindow(me,endOffset); hp+=mine.hp; lp+=mine.lp;
+    }
+    const rated=hp+lp;
+    return {hp,lp,rated,pct:rated?Math.round(hp/rated*100):null};
+  }
   const end=new Date(); end.setHours(0,0,0,0); end.setDate(end.getDate()-endOffset);
   const days=new Set(); for(let i=0;i<7;i++){ const d=new Date(end); d.setDate(end.getDate()-i); days.add(fmtYMD(d)); }
   let hp=0,lp=0;
@@ -2152,7 +2183,7 @@ function renderMore(){
   <div class="list-card">
     <div class="list-row" onclick="openWhoAmI()">
       <div class="lic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div>
-      <div class="lt"><div class="t">I am ${esc((member(meId)||{}).name||"")}</div><div class="s">Also switchable from the avatar, top right</div></div>
+      <div class="lt"><div class="t">I am ${esc((member(meId)||{}).name||"")}</div><div class="s">${ui.authUser?(identityOk()?"Signed in as "+esc(authEmail()):"<span style=\"color:var(--hi)\">Signed in. Tap to pick your name</span>"):state.settings.supabaseUrl?"<span style=\"color:var(--hi)\">Not signed in. Tap to sign in and sync</span>":"Also switchable from the avatar, top right"}</div></div>
       <div class="chev"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg></div>
     </div>
     <div class="list-row" onclick="openPinSetup()">
@@ -2787,12 +2818,140 @@ async function ensureSupabase(){
       s.onload=res; s.onerror=rej; document.head.appendChild(s);
     }).catch(()=>{ throw new Error("Could not load Supabase library (offline?)"); });
   }
-  ui.sb=window.supabase.createClient(state.settings.supabaseUrl,state.settings.supabaseKey);
+  ui.sb=window.supabase.createClient(state.settings.supabaseUrl,state.settings.supabaseKey,
+    {auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
+  ui.sb.auth.onAuthStateChange((ev,session)=>{ ui.authUser=(session&&session.user)||null; });
   return ui.sb;
+}
+
+/* ============================================================
+   SIGN-IN (Supabase Auth, emailed 6-digit code)
+   Sign in once per device; the session is kept and refreshed automatically.
+   ============================================================ */
+const authEmail=()=>((ui.authUser&&ui.authUser.email)||"").toLowerCase();
+const isWorkEmail=e=>new RegExp("@"+WORK_DOMAIN.replace(/\./g,"\\.")+"$","i").test((e||"").trim());
+async function refreshAuth(){
+  const sb=await ensureSupabase(); if(!sb) return null;
+  try{ const {data}=await sb.auth.getSession(); ui.authUser=(data&&data.session&&data.session.user)||null; }
+  catch(e){ /* offline: keep whatever we had */ }
+  return ui.authUser;
+}
+/* The team-list entry this sign-in belongs to (matched by email) */
+function memberForAuth(){
+  const e=authEmail(); if(!e) return null;
+  return state.members.find(m=>(m.email||"").trim().toLowerCase()===e)||null;
+}
+/* True once this device's "who am I" is the signed-in person */
+function identityOk(){ const m=memberForAuth(); return !!(m && m.id===myId()); }
+const SIGNIN_INPUT='style="width:100%;font-size:17px;padding:13px 14px;border-radius:14px;border:1.5px solid var(--line);background:var(--surface-2);color:var(--text)"';
+function openSignIn(email){
+  ui.signinEmail=email||ui.signinEmail||"";
+  openSheet(`
+    <div class="sheet-hd"><h2>Sign in to GSD</h2><button class="sheet-close" onclick="closeSheet()">${X}</button></div>
+    <div class="sheet-body">
+      <p style="color:var(--text-2);font-size:13.5px;margin:0 2px 14px;line-height:1.55">Enter your work email and we'll email you a 6-digit code. You only do this <b>once on each device</b>, then GSD keeps you signed in.</p>
+      <div class="field"><label>Work email</label><input id="siEmail" type="email" inputmode="email" autocomplete="email" autocapitalize="off" placeholder="you@${WORK_DOMAIN}" value="${esc(ui.signinEmail)}" ${SIGNIN_INPUT}></div>
+      <div id="siErr" style="color:var(--hi);font-size:13px;text-align:center;min-height:18px;margin-bottom:8px"></div>
+      <button class="btn primary row" id="siBtn" onclick="sendSignInCode()">Email me a code</button>
+    </div>`);
+  setTimeout(()=>{ const i=$("#siEmail"); if(i){ i.focus(); i.onkeydown=e=>{ if(e.key==="Enter") sendSignInCode(); }; } },80);
+}
+async function sendSignInCode(){
+  const email=(($("#siEmail")||{}).value||"").trim().toLowerCase(), err=$("#siErr"), btn=$("#siBtn");
+  const fail=t=>{ if(err) err.textContent=t; if(btn){ btn.disabled=false; btn.textContent="Email me a code"; } };
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Enter your email address");
+  if(!isWorkEmail(email)) return fail("Use your @"+WORK_DOMAIN+" email");
+  if(btn){ btn.disabled=true; btn.textContent="Sending…"; }
+  try{
+    const sb=await ensureSupabase(); if(!sb) return fail("Set up cloud sync first");
+    const {error}=await sb.auth.signInWithOtp({email,options:{shouldCreateUser:true}});
+    if(error) return fail(error.message||"Couldn't send the code");
+    ui.signinEmail=email; openCodeEntry();
+  }catch(e){ fail("Couldn't send the code. Are you online?"); }
+}
+function openCodeEntry(){
+  openSheet(`
+    <div class="sheet-hd"><h2>Enter your code</h2><button class="sheet-close" onclick="closeSheet()">${X}</button></div>
+    <div class="sheet-body">
+      <p style="color:var(--text-2);font-size:13.5px;margin:0 2px 14px;line-height:1.55">We've emailed a code to <b>${esc(ui.signinEmail)}</b>. It can take a minute to arrive, so check your junk folder too.</p>
+      <div class="field"><input id="siCode" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="one-time-code" placeholder="123456"
+        style="width:100%;text-align:center;letter-spacing:.4em;font-size:26px;padding:14px;border-radius:14px;border:1.5px solid var(--line);background:var(--surface-2);color:var(--text)"></div>
+      <div id="siErr" style="color:var(--hi);font-size:13px;text-align:center;min-height:18px;margin-bottom:8px"></div>
+      <button class="btn primary row" id="siBtn" onclick="verifySignInCode()">Sign in</button>
+      <button class="btn ghost row" style="margin-top:8px" onclick="openSignIn()">Use a different email / resend</button>
+    </div>`);
+  setTimeout(()=>{ const i=$("#siCode"); if(i){ i.focus(); i.onkeydown=e=>{ if(e.key==="Enter") verifySignInCode(); }; } },80);
+}
+async function verifySignInCode(){
+  const token=(($("#siCode")||{}).value||"").replace(/\D/g,""), err=$("#siErr"), btn=$("#siBtn");
+  const fail=t=>{ if(err) err.textContent=t; if(btn){ btn.disabled=false; btn.textContent="Sign in"; } };
+  if(token.length<6) return fail("Enter the code from the email");
+  if(btn){ btn.disabled=true; btn.textContent="Checking…"; }
+  try{
+    const sb=await ensureSupabase();
+    const {data,error}=await sb.auth.verifyOtp({email:ui.signinEmail,token,type:"email"});
+    if(error) return fail(/expired|invalid/i.test(error.message||"")?"That code is wrong or has expired. Try again or resend.":(error.message||"Sign-in failed"));
+    ui.authUser=(data&&data.user)||(data&&data.session&&data.session.user)||null;
+    closeSheet(); toast("✓ Signed in");
+    await startAutoSync();   // restart sync + live updates as the signed-in user
+  }catch(e){ fail("Sign-in failed. Are you online?"); }
+}
+/* After sign-in: point "who am I" at the right team-list entry, claiming or adding one if needed */
+function linkIdentity(){
+  if(!ui.authUser) return;
+  const m=memberForAuth();
+  if(m){ if(m.id!==myId()){ state.settings.currentUserId=m.id; save(); render(); } return; }
+  // Ask once per app load, and never over something you're in the middle of.
+  // (More → "I am…" → Pick your name is always there too.)
+  if(ui.claimPrompted || $("#sheet").classList.contains("show")) return;
+  ui.claimPrompted=true;
+  openClaimSheet();
+}
+function openClaimSheet(){
+  const cur=myId();
+  const free=state.members.filter(m=>!(m.email||"").trim() || m.id===cur)
+    .sort((a,b)=>(a.id===cur?-1:b.id===cur?1:0));
+  const rows=free.map(m=>`
+    <button class="who-row${m.id===cur?" on":""}" onclick="claimMember('${m.id}')">
+      <div class="wa" style="background:${colorFor(m.id)}">${initials(m.name)}</div>
+      <div style="flex:1"><div class="wn">${esc(m.name)}</div><div class="wr">${esc(m.role||"")}</div></div>
+    </button>`).join("");
+  openSheet(`
+    <div class="sheet-hd"><h2>Which one is you?</h2><button class="sheet-close" onclick="closeSheet()">${X}</button></div>
+    <div class="sheet-body">
+      <p style="color:var(--text-2);font-size:13.5px;margin:0 2px 14px;line-height:1.55">You're signed in as <b>${esc(authEmail())}</b>. Pick your name so your tasks, Rocks and timesheet follow you. You only do this once.</p>
+      ${rows}
+      <div class="field" style="margin-top:14px"><label>Not on the list? Add yourself</label><input id="claimName" type="text" autocomplete="name" placeholder="Your full name" ${SIGNIN_INPUT}></div>
+      <button class="btn row" onclick="claimNew()">Add me to the team</button>
+    </div>`);
+}
+function claimMember(id){
+  const m=member(id); if(!m) return;
+  m.email=authEmail(); m.updatedAt=nowISO();
+  state.settings.currentUserId=id; save(); pushRow("members",m,false);
+  closeSheet(); render(); toast("✓ You're "+m.name);
+}
+function claimNew(){
+  const name=(($("#claimName")||{}).value||"").trim();
+  if(name.length<2){ toast("Enter your name"); return; }
+  const m={ id:"m-"+Math.random().toString(36).slice(2,9), name, role:"", email:authEmail(), updatedAt:nowISO() };
+  state.members.push(m); claimMember(m.id);
+}
+async function signOut(){
+  if(!confirm("Sign out of GSD on this device? Your tasks stay here, but nothing syncs until you sign in again.")) return;
+  try{ const sb=await ensureSupabase(); if(sb) await sb.auth.signOut(); }catch(e){}
+  ui.authUser=null; ui.teamHP=null; ui.claimPrompted=false; ui.signinPrompted=true; stopAutoSync(); closeSheet(); render(); toast("Signed out");
 }
 let autoSyncTimer=null, sbChannel=null, focusHooked=false;
 async function startAutoSync(){
   if(!state.settings.supabaseUrl) return;
+  try{ await refreshAuth(); }catch(e){}
+  if(!ui.authUser){
+    stopAutoSync();
+    // Ask once per app load. Nothing syncs until signed in; tasks stay safe on this device.
+    if(!ui.signinPrompted){ ui.signinPrompted=true; if(!$("#sheet").classList.contains("show")) openSignIn(); }
+    render(); return;
+  }
   await doSync(true);
   // periodic fallback poll (covers push + pull if realtime drops)
   if(autoSyncTimer) clearInterval(autoSyncTimer);
@@ -2832,15 +2991,7 @@ function openSyncSheet(){
     <div class="sheet-hd"><h2>Cloud sync</h2><button class="sheet-close" onclick="closeSheet()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
     <div class="sheet-body">
       <p style="color:var(--text-2);font-size:13.5px;margin:0 2px 16px;line-height:1.55">Paste your Supabase <b>Project URL</b> and <b>anon public key</b> (Project Settings → API). Your data then syncs across every device using the same keys.</p>
-      <p style="color:var(--text-3);font-size:12px;margin:0 2px 16px;line-height:1.5">New: the timesheet needs a <code>timesheet</code> table. In Supabase → SQL editor run:<br><code style="display:block;background:var(--surface-2);padding:8px;border-radius:8px;margin-top:6px;font-size:11px;white-space:pre-wrap">create table if not exists timesheet (id text primary key, payload jsonb, updated_at timestamptz, deleted boolean default false);
-alter table timesheet enable row level security;
-create policy "all" on timesheet for all using (true) with check (true);</code></p>
-      <p style="color:var(--text-3);font-size:12px;margin:0 2px 16px;line-height:1.5">Also new: the suggestion box needs an <code>ideas</code> table. Same SQL editor:<br><code style="display:block;background:var(--surface-2);padding:8px;border-radius:8px;margin-top:6px;font-size:11px;white-space:pre-wrap">create table ideas (id text primary key, payload jsonb, updated_at timestamptz, deleted boolean default false);
-alter table ideas enable row level security;
-create policy "all" on ideas for all using (true) with check (true);</code></p>
-      <p style="color:var(--text-3);font-size:12px;margin:0 2px 16px;line-height:1.5">Goals need a <code>goals</code> table. Same SQL editor:<br><code style="display:block;background:var(--surface-2);padding:8px;border-radius:8px;margin-top:6px;font-size:11px;white-space:pre-wrap">create table if not exists goals (id text primary key, payload jsonb, updated_at timestamptz, deleted boolean default false);
-alter table goals enable row level security;
-create policy "all" on goals for all using (true) with check (true);</code></p>
+      <p style="color:var(--text-3);font-size:12px;margin:0 2px 16px;line-height:1.5">After saving, you'll be asked to sign in with your work email. Only signed-in team members can read or change the data.</p>
       <div class="field"><label>Supabase URL</label><input type="text" id="sb-url" value="${esc(state.settings.supabaseUrl)}" placeholder="https://xxxx.supabase.co" autocomplete="off" autocapitalize="off"></div>
       <div class="field"><label>Anon public key</label><textarea id="sb-key" placeholder="eyJhbGci…" style="min-height:80px;font-size:13px;font-family:monospace">${esc(state.settings.supabaseKey)}</textarea></div>
       <button class="btn" onclick="saveSync()">Save & test connection</button>
@@ -2898,10 +3049,15 @@ function needsPush(local,remote){
 }
 async function doSync(silent){
   if(!state.settings.supabaseUrl){ if(!silent){toast("Set up cloud sync first");openSyncSheet();} return; }
-  if(ui.syncing) return; ui.syncing=true;
+  if(ui.syncing) return;
+  if(!ui.authUser){ try{ await refreshAuth(); }catch(e){} }
+  if(!ui.authUser){ if(!silent){ toast("Sign in to sync"); openSignIn(); } return; }
+  ui.syncing=true;
   if(!silent) toast("Syncing…");
   try{
     const sb=await ensureSupabase(); if(!sb) throw new Error("no client");
+    // Only tidy away other people's private data once we're sure who "me" is on this device
+    const sure=identityOk();
     // ---- TASKS: pull BEFORE push, so a device that hasn't caught up can't
     // resurrect a task someone else deleted. Tombstones win, always. ----
     const {data:rTasks}=await sb.from("tasks").select("*");
@@ -2917,7 +3073,9 @@ async function doSync(silent){
     state.tombstones=pruneTombstones(tomb);
     // PUSH only rows that are new or newer than the cloud copy
     const rT={}; (rTasks||[]).forEach(r=>rT[r.id]=r);
-    const taskRows=state.tasks.filter(t=>needsPush(t,rT[t.id])).map(t=>({id:t.id,payload:t,updated_at:t.updatedAt||nowISO(),deleted:false}));
+    // Someone else's Personal task that the cloud no longer shows us: drop our old copy, never push it
+    if(sure && rTasks) state.tasks=state.tasks.filter(t=>!(isHidden(t) && !rT[t.id]));
+    const taskRows=state.tasks.filter(t=>!isHidden(t) && needsPush(t,rT[t.id])).map(t=>({id:t.id,payload:t,updated_at:t.updatedAt||nowISO(),deleted:false}));
     if(taskRows.length) await sb.from("tasks").upsert(taskRows);
     // re-assert any tombstone another device has flipped back to live
     const revived=(rTasks||[]).filter(r=>!r.deleted && state.tombstones[r.id])
@@ -2929,9 +3087,18 @@ async function doSync(silent){
     if(memRows.length) await sb.from("members").upsert(memRows);
     // timesheet (own try — table may not exist on older setups)
     try{
-      const {data:rTS}=await sb.from("timesheet").select("*");
+      // Team high-payoff totals from the server (no one's time blocks). Missing until the SQL is run.
+      try{
+        const {data:hpRows,error:hpErr}=await sb.rpc("gsd_team_hp",{p_today:todayStr()});
+        if(!hpErr && hpRows){ const T={}; hpRows.forEach(r=>T[r.member_id]=r); ui.teamHP=T; }
+      }catch(hpE){ /* summary not set up yet — fall back to local maths */ }
+      // With the summary in place, this device only keeps (and pushes) its own timesheet
+      const ownOnly=sure && !!ui.teamHP, me=myId();
+      if(ownOnly) Object.keys(state.timesheet).forEach(k=>{ if(state.timesheet[k].user!==me) delete state.timesheet[k]; });
+      const {data:rTS0}=await sb.from("timesheet").select("*");
+      const rTS=rTS0&&(ownOnly?rTS0.filter(r=>(r.payload||{}).user===me):rTS0);
       const rS={}; (rTS||[]).forEach(r=>rS[r.id]=r);
-      const tsRows=Object.values(state.timesheet).filter(e=>needsPush(e,rS[e.id])).map(e=>({id:e.id,payload:e,updated_at:e.updatedAt||nowISO(),deleted:false}));
+      const tsRows=Object.values(state.timesheet).filter(e=>(!sure||e.user===me) && needsPush(e,rS[e.id])).map(e=>({id:e.id,payload:e,updated_at:e.updatedAt||nowISO(),deleted:false}));
       if(tsRows.length) await sb.from("timesheet").upsert(tsRows);
       if(rTS){
         const map={...state.timesheet};
@@ -2964,7 +3131,7 @@ async function doSync(silent){
           setTimeout(()=>toast((after-before)+" new suggestion"+(after-before>1?"s":"")+" to review"),1200);
       }
     }catch(idErr){ console.warn("ideas sync skipped",idErr&&idErr.message); }
-    try{ state.goals=await syncList(sb,"goals",state.goals||[]); ui.goalsSyncErr=""; }catch(gErr){ ui.goalsSyncErr=(gErr&&gErr.message)||"sync failed"; console.warn("goals sync skipped",ui.goalsSyncErr); }
+    try{ state.goals=await syncList(sb,"goals",state.goals||[],sure?(g=>!g.owner||g.owner===myId()):null); ui.goalsSyncErr=""; }catch(gErr){ ui.goalsSyncErr=(gErr&&gErr.message)||"sync failed"; console.warn("goals sync skipped",ui.goalsSyncErr); }
     // PULL remote members (fetched above)
     if(rMembers){
       const map={}; state.members.forEach(m=>map[m.id]=m);
@@ -2981,6 +3148,7 @@ async function doSync(silent){
       if(!state.members.find(m=>m.isMe)) state.members.unshift({...ME});
     }
     save(); ui.lastSync=nowISO();
+    if(!identityOk()) setTimeout(linkIdentity,300);
     const ae=document.activeElement;
     if(!ae || !/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) render();
     if(!silent) toast("✓ Synced across devices");
@@ -4290,15 +4458,18 @@ function upsertGoal(g){
   if(i>=0) state.goals[i]=g; else state.goals.push(g);
   save(); pushRow("goals",g);
 }
-async function syncList(sb,table,list){
+async function syncList(sb,table,list,mine){
   const {data:r,error}=await sb.from(table).select("*"); if(error) throw error;
+  const remote0={}; (r||[]).forEach(x=>remote0[x.id]=x);
+  // mine(): rows this person owns. Others' rows the cloud no longer shows us are dropped, never pushed.
+  if(mine) list=list.filter(i=>mine(i)||remote0[i.id]);
   const map={}; list.forEach(i=>map[i.id]=i);
   const remote={}; (r||[]).forEach(x=>{ remote[x.id]=x;
     if(x.deleted){ delete map[x.id]; return; }
     const l=map[x.id]; if(!l || new Date(x.updated_at)>new Date(l.updatedAt||0)) map[x.id]=x.payload; });
   Object.keys(state.tombstones||{}).forEach(id=>delete map[id]);
   const out=Object.values(map);
-  const push=out.filter(i=>!remote[i.id] || new Date(i.updatedAt||0)>new Date(remote[i.id].updated_at))
+  const push=out.filter(i=>(!mine||mine(i)) && (!remote[i.id] || new Date(i.updatedAt||0)>new Date(remote[i.id].updated_at)))
     .map(i=>({id:i.id,payload:i,updated_at:i.updatedAt||nowISO(),deleted:false}));
   if(push.length){ const {error:pe}=await sb.from(table).upsert(push); if(pe) throw pe; }
   return out;
